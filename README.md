@@ -190,9 +190,16 @@ plugin as critical (`e.read()`, `n.copy()`, `window.cordova`, webpack's
 - **Every route to native code.** `cordova.exec`, `Bridge.exec`, `Android.exec`,
   `webkit.messageHandlers.exec.postMessage`, and `cordova.require(…)` get the
   same rules, and a command sent straight to the `Executor` service is graded
-  like `Executor.execute`.
-- **Every way to patch.** Assignment, `delete`, `Object.defineProperty`,
-  `Object.defineProperties`, `Object.assign`, and `Reflect.*` count as hooks.
+  like `Executor.execute`. Helpers such as
+  `call = (service, action, args) => Bridge.exec(…, service, action, args)` are
+  followed, so each `call(…)` is graded on its own. A service name the scanner
+  can't work out is `review`.
+- **Every way to patch.** Assignment (also destructuring), `delete`,
+  `Object.defineProperty`, `Object.defineProperties`, `Object.assign`,
+  `__defineGetter__`, and `Reflect.*` count as hooks.
+- **Code in strings.** Readable code passed to `eval`, `Function`, or
+  `setTimeout`, or put in an inline `<script>`, gets the same rules as the rest
+  of the file.
 - **One-hop taint.** Values built from `fetch` / `XMLHttpRequest` responses or
   decoders are tracked through variables and `.then(...)` chains, into `eval`,
   shell commands, and files written where code is loaded from.
@@ -210,7 +217,7 @@ plugin as critical (`e.read()`, `n.copy()`, `window.cordova`, webpack's
 | Archive | `install_path_collision` (C), `path_traversal`, `duplicate_entry`, `encrypted_entry`, `unsupported_compression`, `oversized_entry`, `total_size_limit`, `too_many_entries`, `native_binary`, `header_mismatch` (H), `absolute_path`, `nested_archive`, `metadata_path_content` (M) |
 | Manifest | `missing`, `invalid_json`, `no_entrypoint`, `main_escapes_plugin_dir` (C), `missing_id/name/version`, `readme_password_form` (readme or changelog renders a password form; DOMPurify keeps forms) (H), `invalid_id`, `invalid_version`, `invalid_price`, `invalid_min_version_code`, `missing_icon`, `missing_readme`, `non_js_entry`, `main_loader_mismatch`, `readme_form` (M), `dependencies`, `icon_too_large` (L), `main_fallback` (I) |
 | Shell | `remote_command` (C), `decoded_command` (H), `dangerous_command` (C/H/M: download-and-run, decode-and-run, reverse shell, miner, wiping `/sdcard`/`$HOME`, other apps' data, `su`, download-then-chmod, SSH keys / stored credentials, curl file uploads, piping env or files to the network, untrusted package sources, cron/boot persistence, shell-profile persistence), `load_library` (C), `exec` (H/M/L by what the command runs; keys end in `:program`, `:inspect`, or `write:input`), `terminal_module`, `terminal_environment`, `process_control` (M/H), `staged_script` (H), `encoded_script`, `builds_remote_source` (M; L when pinned), `script_file` (L; shipped `.sh` / `#!` scripts get the same command checks) |
-| Native | `plugin_context_bridge` (native bridge calls to `Tee`), `cordova_exec_dynamic` (C), `account_bridge` (`Authenticator`; C for `saveToken`, else H), `cordova_exec`, `manage_all_files`, `in_app_purchase` (H), `permission_request`, `launch_app`, `intent_access`, `purchase_read`, `cordova_require`, `cordova_plugin` (M), `file_intent`, `device_setting`, `os_integration` (L) |
+| Native | `plugin_context_bridge` (native bridge calls to `Tee`) (C), `account_bridge` (`Authenticator`; C for `saveToken`, else H), `cordova_exec`, `cordova_exec_dynamic`, `manage_all_files`, `in_app_purchase` (H), `permission_request`, `launch_app`, `intent_access`, `purchase_read`, `cordova_require`, `cordova_plugin` (M), `file_intent`, `device_setting`, `os_integration` (L) |
 | Tampering | `core_module_override` (`acode.define("fs")` etc.) (C), `self_modify` (writes scripts or `plugin.json` where code is loaded from; C when the content is downloaded or it rewrites the entry/manifest, else H), `app_navigation` (H: a website or an address built at runtime; M: another local page, `window.open`; L: the plugin's own page), `acode_api`, `cordova_bridge` (also `Bridge` and `Android`), `network_hook` (`fetch`, `XMLHttpRequest`, `WebSocket`, `EventSource`, `Response`, `sendBeacon`; L for polyfills), `native_api` (hooks `system`, `Executor`, `sdcard`…), `dom_hook` (wraps `addEventListener`, `appendChild`, input `value`…), `ads`, `plugin_settings` (edits `pluginsDisabled`), `other_plugin`, `plugin_files` (writes into another plugin's folder), `rewards` (H), `editor_manager`, `navigator` (overrides `navigator.*`), `define_dynamic`, `unmount_dynamic` (M) |
 | Dynamic code | `remote_code`, `remote_import` (C), `remote_script`, `remote_worker`, `decoded_exec`, `indirect_function_constructor` (H), `eval`, `function_constructor`, `inline_script`, `script_blob`, `html_script`, `remote_frame` (M; L when the address is built at runtime), `remote_html`, `decoded_html` (M: `innerHTML`, `insertAdjacentHTML`, `createContextualFragment`, `srcdoc`, `on*` attributes), `string_timer`, `script_element`, `import_expression`, `inline_handler` (L) |
 | Acode API | `webview_remote_page` (M), `webview`, `webview_script`, `intent_module`, `intent_handler`, `require_dynamic`, `page_control` (reload, exit, history), `placeholder_plugin_id` (L), `install_plugin` (M), `editor_hook`, `require_module`, `define_module`, `global_key_listener` (I) |

@@ -148,6 +148,8 @@ pub struct RuleContext<'a> {
     /// Globals known not to exist where the current code runs, such as `fetch`
     /// inside `if (!window.fetch) { … }`.
     pub missing_globals: Vec<String>,
+    /// How many strings of code this one is nested in (`eval("…")`).
+    code_depth: u8,
     line_starts: Vec<usize>,
     pub findings: Vec<Finding>,
     pub facts: FileFacts,
@@ -162,6 +164,7 @@ impl<'a> RuleContext<'a> {
             entry: None,
             own_page: None,
             missing_globals: Vec::new(),
+            code_depth: 0,
             line_starts: line_starts(source),
             findings: Vec::new(),
             facts: FileFacts::default(),
@@ -313,11 +316,13 @@ impl Call<'_> {
     }
 }
 
+/// Rewrites a call to the one form the rules know.
+///
 /// Acode's own bridge (`Bridge`, and the raw `Android` / `webkit` objects under
 /// it) offers what `cordova` did. Rewrites calls on it to the `cordova` form,
 /// so every rule covers both. `exec` arguments are spread out after the
 /// service and action: `cordova.exec(ok, fail, service, action, a, b)`.
-fn native_bridge_call(call: &Call<'_>) -> Option<(String, Vec<Arg>)> {
+fn canonical_call(call: &Call<'_>) -> Option<(String, Vec<Arg>)> {
     // Unknown text keeps where it came from, not what it says.
     let spread = |args: Option<&Arg>| -> Vec<Arg> {
         let Some(args) = args else {
@@ -356,6 +361,26 @@ fn native_bridge_call(call: &Call<'_>) -> Option<(String, Vec<Arg>)> {
         out.extend(spread(args));
         ("$native.exec".to_string(), out)
     };
+    // `window.__defineGetter__("fetch", f)` is an old spelling of defineProperty.
+    if let Some(object) = call
+        .path
+        .strip_suffix("__defineGetter__")
+        .or_else(|| call.path.strip_suffix("__defineSetter__"))
+    {
+        let object = match object.strip_suffix('.') {
+            Some(object) => object,
+            None if object.is_empty() => "$global",
+            None => return None,
+        };
+        let target = Arg {
+            path: Some(object.to_string()),
+            ..Arg::default()
+        };
+        return Some((
+            "Object.defineProperty".to_string(),
+            vec![target, call.arg(0).cloned().unwrap_or_default()],
+        ));
+    }
     match call.path {
         "cordova.exec" | "Bridge.exec" => Some(exec(call.arg(2), call.arg(3), call.arg(4))),
         "Android.exec" => Some(exec(call.arg(0), call.arg(1), call.arg(2))),
@@ -383,7 +408,7 @@ pub fn classify_call(ctx: &mut RuleContext<'_>, call: &Call<'_>) {
     let path = call.path;
     let span = Some(call.span);
 
-    if let Some((path, args)) = native_bridge_call(call) {
+    if let Some((path, args)) = canonical_call(call) {
         classify_call(
             ctx,
             &Call {
@@ -516,6 +541,7 @@ pub fn classify_call(ctx: &mut RuleContext<'_>, call: &Call<'_>) {
                     "Timer runs a string as code",
                     code.text().unwrap_or_default(),
                 );
+                classify_code_strings(ctx, call.span, code);
             }
         }
         "fetch" => {
@@ -1045,6 +1071,9 @@ fn classify_set_attribute(ctx: &mut RuleContext<'_>, call: &Call<'_>, receiver: 
                 );
             }
         }
+        "action" if receiver == "$element:form" => {
+            classify_form_action(ctx, call.span, value.text());
+        }
         "src" if receiver == "$element:iframe" => {
             classify_frame(ctx, call.span, value.text());
         }
@@ -1149,6 +1178,48 @@ fn classify_code_sink(ctx: &mut RuleContext<'_>, call: &Call<'_>, id: &str, name
         message,
         evidence,
     );
+    classify_code_strings(ctx, call.span, code);
+}
+
+fn classify_code_strings(ctx: &mut RuleContext<'_>, span: Span, code: &Arg) {
+    for text in code.command_texts() {
+        classify_code_string(ctx, span, text);
+    }
+}
+
+/// Code passed as a readable string (`setTimeout("location.href = '…'")`) gets
+/// the same rules as the code around it. Findings point at the outer call.
+pub fn classify_code_string(ctx: &mut RuleContext<'_>, span: Span, code: &str) {
+    const MAX_CODE_DEPTH: u8 = 3;
+    if ctx.code_depth >= MAX_CODE_DEPTH || code.trim().is_empty() {
+        return;
+    }
+    // A function body may `return`, which a script can't.
+    let source = format!("(function(){{{code}\n}})()");
+    let mut inner = RuleContext::new(ctx.file, &source, ctx.plugin_id);
+    inner.entry = ctx.entry;
+    inner.code_depth = ctx.code_depth + 1;
+    inner.missing_globals = ctx.missing_globals.clone();
+    if ctx.stays_in_own_page() {
+        inner.own_page = Some(Span::new(0, source.len() as u32));
+    }
+    crate::js::analyze(&mut inner);
+    let RuleContext {
+        findings, facts, ..
+    } = inner;
+    let position = ctx.source_span(span);
+    for mut finding in findings {
+        // The outer file is already checked for obfuscation as a whole.
+        if finding.category != Category::Obfuscation {
+            finding.span = Some(position);
+            ctx.push(finding);
+        }
+    }
+    ctx.facts.urls.extend(facts.urls);
+    ctx.facts.required_modules.extend(facts.required_modules);
+    ctx.facts.defined_modules.extend(facts.defined_modules);
+    ctx.facts.reads_sensitive_data |= facts.reads_sensitive_data;
+    ctx.facts.listens_to_keys |= facts.listens_to_keys;
 }
 
 fn sink_severity(code: &Arg, call: &Call<'_>, base: Severity) -> Severity {
@@ -2532,7 +2603,7 @@ fn classify_native_exec(ctx: &mut RuleContext<'_>, call: &Call<'_>) {
         }
         None => ctx.add(
             "native.cordova_exec_dynamic",
-            Severity::Critical,
+            Severity::High,
             Category::Native,
             span,
             "Raw native bridge call with a service name computed at runtime",
@@ -3016,6 +3087,24 @@ pub fn classify_frame(ctx: &mut RuleContext<'_>, span: Span, url: Option<&str>) 
     record_url(ctx, url);
 }
 
+/// Submitting a form loads its `action` in place of the page it is on.
+pub fn classify_form_action(ctx: &mut RuleContext<'_>, span: Span, url: Option<&str>) {
+    if matches!(
+        url.map(destination),
+        Some(Destination::Remote(_) | Destination::Runtime) | None
+    ) {
+        let url = url.map(|url| Arg {
+            value: Some(url.to_string()),
+            ..Arg::default()
+        });
+        classify_navigation(ctx, span, url.as_ref(), "form action");
+    }
+}
+
+static FORM_ACTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)<form\b[^>]*?\saction\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))"#).unwrap()
+});
+
 static FRAME_SRC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)<iframe\b[^>]*?\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))"#).unwrap()
 });
@@ -3027,7 +3116,7 @@ static META_REFRESH: LazyLock<Regex> = LazyLock::new(|| {
 static REFRESH_URL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)\burl\s*=\s*['"]?([^"'\s>]+)"#).unwrap());
 
-/// Frames and redirects written as HTML.
+/// Frames, forms, and redirects written as HTML.
 fn classify_markup(ctx: &mut RuleContext<'_>, span: Span, html: Option<&str>) {
     let Some(html) = html else {
         return;
@@ -3035,6 +3124,10 @@ fn classify_markup(ctx: &mut RuleContext<'_>, span: Span, html: Option<&str>) {
     for captures in FRAME_SRC.captures_iter(html) {
         let url = captures.iter().skip(1).flatten().next();
         classify_frame(ctx, span, url.map(|url| url.as_str()));
+    }
+    for captures in FORM_ACTION.captures_iter(html) {
+        let url = captures.iter().skip(1).flatten().next();
+        classify_form_action(ctx, span, url.map(|url| url.as_str()));
     }
     for tag in META_REFRESH.find_iter(html) {
         // Without a URL it only reloads.
