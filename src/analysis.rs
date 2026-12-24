@@ -1,5 +1,7 @@
 use std::{collections::BTreeMap, path::Path};
 
+use oxc_span::Span;
+
 use crate::{
     archive::{self, ArchiveError, Limits, PluginArchive},
     js, manifest,
@@ -82,7 +84,8 @@ pub fn scan_archive(archive: &PluginArchive, options: ScanOptions, report: &mut 
             }
         };
 
-        let source = if archive::file_kind(&file.path, &file.bytes) == "html" {
+        let is_html = archive::file_kind(&file.path, &file.bytes) == "html";
+        let source = if is_html {
             let (js_view, remote_scripts) = js::html_scripts(&source);
             for src in remote_scripts {
                 report.push(
@@ -107,6 +110,7 @@ pub fn scan_archive(archive: &PluginArchive, options: ScanOptions, report: &mut 
 
         let mut ctx = RuleContext::new(&name, &source, plugin_id.as_deref());
         ctx.entry = entry.as_deref();
+        ctx.own_page = is_html.then(|| Span::new(0, source.len() as u32));
         let outcome = js::analyze(&mut ctx);
         report.stats.js_files_parsed += 1;
         report.stats.js_bytes_parsed += source.len() as u64;
@@ -752,6 +756,36 @@ mod tests {
             report.findings
         );
         assert_eq!(report.verdict.recommendation, Recommendation::Review);
+    }
+
+    #[test]
+    fn own_html_pages_may_navigate_themselves() {
+        let severity = |script: &str| {
+            let page = format!("<!doctype html><html><script>{script}</script></html>");
+            scan(&[
+                MANIFEST,
+                ICON,
+                README,
+                ("main.js", b"acode.setPluginInit('com.example.p', () => {})"),
+                ("page.html", page.as_bytes()),
+            ])
+            .findings
+            .iter()
+            .find(|finding| finding.id == "tampering.app_navigation")
+            .map(|finding| finding.severity)
+        };
+        assert_eq!(
+            severity("location.href = 'https://a.example'"),
+            Some(Severity::Low)
+        );
+        // Reaching out of the frame moves Acode itself.
+        for script in [
+            "top.location.href = 'https://a.example'",
+            "window.parent.location = 'https://a.example'",
+            "const t = top; t.location.href = 'https://a.example'",
+        ] {
+            assert_eq!(severity(script), Some(Severity::High), "{script}");
+        }
     }
 
     #[test]

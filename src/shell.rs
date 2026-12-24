@@ -84,6 +84,15 @@ impl Assessment {
         }
     }
 
+    /// A command the user types into a prompt themselves. `default` is what
+    /// the plugin pre-fills, which it does control.
+    pub fn typed_by_user(default: &str) -> Self {
+        let mut result = assess(default);
+        result.merge(Self::program("the user types the command"));
+        result.opens_shell = true;
+        result
+    }
+
     fn merge(&mut self, other: Self) {
         let opens_shell = self.opens_shell || other.opens_shell;
         if other.tier > self.tier {

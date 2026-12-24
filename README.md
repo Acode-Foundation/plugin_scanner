@@ -76,6 +76,17 @@ plugin as critical (`e.read()`, `n.copy()`, `window.cordova`, webpack's
   `Terminal`, `ftp`, `sftp`, `iap`, `CreateServer`, `cordova.plugin.http`) and
   the modules registered in `lib/acode.js`. Generic method names on unknown
   receivers are, at most, Low-confidence hints.
+- **Polyfills are not hooks.** `window.fetch = f` is High, but Low when the
+  code can only run if `fetch` is missing: `if (!window.fetch)`,
+  `typeof fetch === "undefined"`, `"fetch" in window`, `??=`, or an early
+  `return`. A check that doesn't prove it's missing doesn't count.
+- **Whose page moves.** Redirecting Acode's page is High. A script in the
+  plugin's own HTML file, or a function only ever written into another page
+  (`${fn.toString()}`), moves that page instead (Low), unless it reaches for
+  `top` or `parent`. `system.openInBrowser(url)` is the right way to open a link.
+- **Commands the user types.** `Executor.execute(await acode.prompt("Command"))`
+  is Medium. The prompt's default value is still checked, and a default built
+  at runtime makes it High again.
 - **Context-graded sinks.** `eval(x)` with an unknown argument is Medium. It
   becomes High when the argument comes from a decoder (`atob`,
   `fromCharCode`...) and Critical when it comes from a network response.
@@ -97,6 +108,9 @@ plugin as critical (`e.read()`, `n.copy()`, `window.cordova`, webpack's
     dangerous form: `rm -rf ~/` is Critical, `rm -rf ~/.cache/x` is not;
     reading `/etc/profile` is not persistence; Acode's own
     `/data/data/com.foxdebug.acode…` folder is not another app's.
+  - The official install scripts of rustup, nvm, pnpm, bun, deno, and uv, piped
+    straight to a shell, are `review` instead of `block`. The URL must match
+    exactly, with nothing else in the pipeline.
 - **Shell helpers are followed.** In `const sh = c => Executor.execute(c)`,
   each `sh("…")` call is graded with its own command, also when the sink sits
   in a callback inside the helper (`new Promise(r => Executor.start(cmd, …))`).
@@ -173,6 +187,12 @@ plugin as critical (`e.read()`, `n.copy()`, `window.cordova`, webpack's
   - `String.fromCharCode(...)`, `[...].join("")`, `"lave".split("").reverse().join("")`
   - `(0, fn)(...)`, `fn.call(t, ...)`, `fn.apply(t, [...])`, `fn.bind(t)(...)`,
     `Reflect.apply(fn, t, [...])`
+- **Every route to native code.** `cordova.exec`, `Bridge.exec`, `Android.exec`,
+  `webkit.messageHandlers.exec.postMessage`, and `cordova.require(…)` get the
+  same rules, and a command sent straight to the `Executor` service is graded
+  like `Executor.execute`.
+- **Every way to patch.** Assignment, `delete`, `Object.defineProperty`,
+  `Object.defineProperties`, `Object.assign`, and `Reflect.*` count as hooks.
 - **One-hop taint.** Values built from `fetch` / `XMLHttpRequest` responses or
   decoders are tracked through variables and `.then(...)` chains, into `eval`,
   shell commands, and files written where code is loaded from.
@@ -190,10 +210,10 @@ plugin as critical (`e.read()`, `n.copy()`, `window.cordova`, webpack's
 | Archive | `install_path_collision` (C), `path_traversal`, `duplicate_entry`, `encrypted_entry`, `unsupported_compression`, `oversized_entry`, `total_size_limit`, `too_many_entries`, `native_binary`, `header_mismatch` (H), `absolute_path`, `nested_archive`, `metadata_path_content` (M) |
 | Manifest | `missing`, `invalid_json`, `no_entrypoint`, `main_escapes_plugin_dir` (C), `missing_id/name/version`, `readme_password_form` (readme or changelog renders a password form; DOMPurify keeps forms) (H), `invalid_id`, `invalid_version`, `invalid_price`, `invalid_min_version_code`, `missing_icon`, `missing_readme`, `non_js_entry`, `main_loader_mismatch`, `readme_form` (M), `dependencies`, `icon_too_large` (L), `main_fallback` (I) |
 | Shell | `remote_command` (C), `decoded_command` (H), `dangerous_command` (C/H/M: download-and-run, decode-and-run, reverse shell, miner, wiping `/sdcard`/`$HOME`, other apps' data, `su`, download-then-chmod, SSH keys / stored credentials, curl file uploads, piping env or files to the network, untrusted package sources, cron/boot persistence, shell-profile persistence), `load_library` (C), `exec` (H/M/L by what the command runs; keys end in `:program`, `:inspect`, or `write:input`), `terminal_module`, `terminal_environment`, `process_control` (M/H), `staged_script` (H), `encoded_script`, `builds_remote_source` (M; L when pinned), `script_file` (L; shipped `.sh` / `#!` scripts get the same command checks) |
-| Native | `plugin_context_bridge` (`cordova.exec` to `Tee`), `cordova_exec_dynamic` (C), `account_bridge` (`Authenticator`; C for `saveToken`, else H), `cordova_exec`, `manage_all_files`, `in_app_purchase` (H), `permission_request`, `launch_app`, `intent_access`, `purchase_read`, `cordova_require`, `cordova_plugin` (M), `file_intent`, `device_setting`, `os_integration` (L) |
-| Tampering | `core_module_override` (`acode.define("fs")` etc.) (C), `self_modify` (writes scripts or `plugin.json` where code is loaded from; C when the content is downloaded or it rewrites the entry/manifest, else H), `acode_api`, `cordova_bridge`, `network_hook`, `native_api` (hooks `system`, `Executor`, `sdcard`…), `dom_hook` (wraps `addEventListener`, `appendChild`, input `value`…), `ads`, `plugin_settings` (edits `pluginsDisabled`), `other_plugin`, `plugin_files` (writes into another plugin's folder), `rewards` (H), `editor_manager`, `define_dynamic`, `unmount_dynamic` (M) |
-| Dynamic code | `remote_code`, `remote_import` (C), `remote_script`, `remote_worker`, `decoded_exec`, `indirect_function_constructor` (H), `eval`, `function_constructor`, `inline_script`, `script_blob`, `html_script`, `remote_html`, `decoded_html` (M: `innerHTML`, `insertAdjacentHTML`, `createContextualFragment`, `srcdoc`, `on*` attributes), `string_timer`, `script_element`, `import_expression`, `inline_handler` (L) |
-| Acode API | `webview_remote_page` (M), `webview`, `webview_script`, `intent_module`, `intent_handler`, `require_dynamic` (L), `install_plugin` (M), `editor_hook`, `require_module`, `define_module`, `global_key_listener` (I) |
+| Native | `plugin_context_bridge` (native bridge calls to `Tee`), `cordova_exec_dynamic` (C), `account_bridge` (`Authenticator`; C for `saveToken`, else H), `cordova_exec`, `manage_all_files`, `in_app_purchase` (H), `permission_request`, `launch_app`, `intent_access`, `purchase_read`, `cordova_require`, `cordova_plugin` (M), `file_intent`, `device_setting`, `os_integration` (L) |
+| Tampering | `core_module_override` (`acode.define("fs")` etc.) (C), `self_modify` (writes scripts or `plugin.json` where code is loaded from; C when the content is downloaded or it rewrites the entry/manifest, else H), `app_navigation` (H: a website or an address built at runtime; M: another local page, `window.open`; L: the plugin's own page), `acode_api`, `cordova_bridge` (also `Bridge` and `Android`), `network_hook` (`fetch`, `XMLHttpRequest`, `WebSocket`, `EventSource`, `Response`, `sendBeacon`; L for polyfills), `native_api` (hooks `system`, `Executor`, `sdcard`…), `dom_hook` (wraps `addEventListener`, `appendChild`, input `value`…), `ads`, `plugin_settings` (edits `pluginsDisabled`), `other_plugin`, `plugin_files` (writes into another plugin's folder), `rewards` (H), `editor_manager`, `navigator` (overrides `navigator.*`), `define_dynamic`, `unmount_dynamic` (M) |
+| Dynamic code | `remote_code`, `remote_import` (C), `remote_script`, `remote_worker`, `decoded_exec`, `indirect_function_constructor` (H), `eval`, `function_constructor`, `inline_script`, `script_blob`, `html_script`, `remote_frame` (M; L when the address is built at runtime), `remote_html`, `decoded_html` (M: `innerHTML`, `insertAdjacentHTML`, `createContextualFragment`, `srcdoc`, `on*` attributes), `string_timer`, `script_element`, `import_expression`, `inline_handler` (L) |
+| Acode API | `webview_remote_page` (M), `webview`, `webview_script`, `intent_module`, `intent_handler`, `require_dynamic`, `page_control` (reload, exit, history), `placeholder_plugin_id` (L), `install_plugin` (M), `editor_hook`, `require_module`, `define_module`, `global_key_listener` (I) |
 | Network | `suspicious_endpoint` (H/M/L by host type), `hardcoded_bot_token` (H), `remote_command`, `acode_account_write` (H: non-GET to `acode.app/api`, which Acode sends with the user's cookies), `acode_account_read` (M), `native_http`, `remote_storage`, `local_server`, `beacon` (M), `fetch`, `xhr`, `websocket`, `event_source`, `open_browser` (L) |
 | Filesystem / storage | `delete`, `sdcard_write`, `system_write`, `system_exec_bits`, `storage_access_request`, `cordova_file`, `web_storage_dump` (M), `write`, `sdcard_read`, `system_read`, `cookies`, `clipboard_read` (L), `read`, `module`, `plugin_dir`, `web_storage`, `indexeddb` (I) |
 | Obfuscation | `obfuscator_tool`, `packer`, `jsfuck`, `encoded_js_payload` (H), `js.parse_failed`, `js.too_large`, `js.invalid_utf8` (M), `escaped_strings`, `hex_array` (L) |
@@ -208,7 +228,7 @@ Prefixes are omitted in the table; full IDs look like `shell.exec`.
 {
   "schema_version": 2,
   "scanner_version": "0.5.0",
-  "rules_version": "2026.11.4",        // rescan stored plugins when this changes
+  "rules_version": "2026.12.1",        // rescan stored plugins when this changes
   "plugin": { "id", "name", "version", "main", "entry", "permissions", "dependencies", ... },
   "verdict": { "risk": "high", "recommendation": "review", "complete": true, "reasons": ["..."] },
   "summary": { "total_findings", "by_severity", "by_category" },

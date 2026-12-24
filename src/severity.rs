@@ -103,7 +103,7 @@ impl Category {
             Self::Archive => "Archive integrity",
             Self::Manifest => "Manifest",
             Self::Shell => "Shell command execution",
-            Self::Native => "Android / Cordova native access",
+            Self::Native => "Native device access",
             Self::Tampering => "Acode or other-plugin tampering",
             Self::DynamicCode => "Dynamic or remote code",
             Self::Network => "Network access",
@@ -124,7 +124,7 @@ impl Category {
             Self::Shell => {
                 "can run shell commands in the terminal environment or load native libraries"
             }
-            Self::Native => "calls Android / Cordova native plugins directly",
+            Self::Native => "calls Android / iOS native services directly",
             Self::Tampering => "changes Acode itself, core modules, or other installed plugins",
             Self::DynamicCode => {
                 "builds, decodes, or downloads code at runtime that reviewers can't see"
