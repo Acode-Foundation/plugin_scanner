@@ -100,6 +100,8 @@ const BASE64_PAYLOAD_MIN_LEN: usize = 200;
 pub struct FileFacts {
     /// Every http(s)/ws(s) URL that appears in a string.
     pub urls: Vec<String>,
+    /// Those that are passed to a call or assigned, not only stored in an object.
+    pub used_urls: Vec<String>,
     pub required_modules: Vec<String>,
     pub defined_modules: Vec<String>,
     /// Reads data worth stealing: files, editor text, cookies, purchases, clipboard.
@@ -1216,6 +1218,7 @@ pub fn classify_code_string(ctx: &mut RuleContext<'_>, span: Span, code: &str) {
         }
     }
     ctx.facts.urls.extend(facts.urls);
+    ctx.facts.used_urls.extend(facts.used_urls);
     ctx.facts.required_modules.extend(facts.required_modules);
     ctx.facts.defined_modules.extend(facts.defined_modules);
     ctx.facts.reads_sensitive_data |= facts.reads_sensitive_data;

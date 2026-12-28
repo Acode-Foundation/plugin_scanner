@@ -534,11 +534,13 @@ impl<'s> Resolver<'s> {
                 left + &right
             }
             Expression::Identifier(ident) => self.strings.get(&self.symbol(ident)?)?.clone(),
-            Expression::StaticMemberExpression(member) => self
-                .object_strings
-                .get(&self.local_function(&member.object)?)?
-                .get(member.property.name.as_str())?
-                .clone(),
+            Expression::StaticMemberExpression(member)
+                if self
+                    .local_function(&member.object)
+                    .is_some_and(|symbol| self.is_private(symbol)) =>
+            {
+                self.field_text(expr)?
+            }
             Expression::CallExpression(call) => self.fold_call(call, depth + 1)?,
             _ => return None,
         };
@@ -1164,11 +1166,33 @@ impl<'s> Resolver<'s> {
         self.approx(call.arguments.first()?.as_expression()?, 0)
     }
 
+    /// Top-level names can be exported, and those of a plain script are shared
+    /// with every other script, so other files may change what they hold.
+    fn is_private(&self, symbol: SymbolId) -> bool {
+        self.scoping.symbol_scope_id(symbol) != self.scoping.root_scope_id()
+    }
+
+    /// The text a read-only object was made with, as far as this file shows.
+    /// Not proof of what it holds at runtime unless the object `is_private`,
+    /// so it may add a finding but never lower one.
+    fn field_text(&self, expr: &Expression<'_>) -> Option<String> {
+        let Expression::StaticMemberExpression(member) = expr.get_inner_expression() else {
+            return None;
+        };
+        self.object_strings
+            .get(&self.local_function(&member.object)?)?
+            .get(member.property.name.as_str())
+            .cloned()
+    }
+
     /// Whether `expr` is the list at `target`, possibly filtered or copied:
     /// `(editor.completers || []).filter(…)`.
     fn is_list_from(&self, expr: &Expression<'_>, target: &str) -> bool {
         match expr.get_inner_expression() {
-            Expression::LogicalExpression(logical) => self.is_list_from(&logical.left, target),
+            // `list && other` is `other`, so only fallbacks keep the list.
+            Expression::LogicalExpression(logical) => {
+                logical.operator != LogicalOperator::And && self.is_list_from(&logical.left, target)
+            }
             Expression::CallExpression(call) => matches!(
                 call.callee.get_inner_expression(),
                 Expression::StaticMemberExpression(member)
@@ -2407,6 +2431,30 @@ impl Scanner<'_, '_, '_, '_> {
         }
     }
 
+    /// Notes URLs that are handed to something instead of only being stored.
+    fn note_used_urls(&mut self, args: &[Arg], exprs: &[Option<&Expression<'_>>]) {
+        for arg in args {
+            let texts = arg
+                .text()
+                .into_iter()
+                .chain(arg.variants.iter().map(String::as_str));
+            self.ctx.facts.used_urls.extend(
+                texts
+                    .filter(|text| rules::is_remote_url(text))
+                    .map(str::to_string),
+            );
+        }
+        for text in exprs
+            .iter()
+            .flatten()
+            .filter_map(|expr| self.resolver.field_text(expr))
+        {
+            if rules::is_remote_url(&text) {
+                self.ctx.facts.used_urls.push(text);
+            }
+        }
+    }
+
     fn global_name(&self, ident: &IdentifierReference<'_>) -> Option<String> {
         self.resolver
             .symbol(ident)
@@ -2563,11 +2611,21 @@ impl Scanner<'_, '_, '_, '_> {
 impl<'a> Visit<'a> for Scanner<'_, '_, '_, '_> {
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
         let path = self.callee_path(&it.callee);
-        let args: Vec<Arg> = it
+        let mut args: Vec<Arg> = it
             .arguments
             .iter()
             .map(|argument| self.resolver.argument_info(argument))
             .collect();
+        let exprs: Vec<_> = it.arguments.iter().map(Argument::as_expression).collect();
+        self.note_used_urls(&args, &exprs);
+        if matches!(
+            path.as_str(),
+            "acode.setPluginInit" | "acode.setPluginUnmount"
+        ) && let Some(id) = args.first_mut()
+            && id.value.is_none()
+        {
+            id.value = exprs[0].and_then(|expr| self.resolver.field_text(expr));
+        }
         if self.resolver.covered.contains(&it.span.start) {
             // A sink inside a helper whose every call was graded on its own.
         } else if let Some(wrapper) =
@@ -2692,6 +2750,8 @@ impl<'a> Visit<'a> for Scanner<'_, '_, '_, '_> {
             .iter()
             .map(|argument| self.resolver.argument_info(argument))
             .collect();
+        let exprs: Vec<_> = it.arguments.iter().map(Argument::as_expression).collect();
+        self.note_used_urls(&args, &exprs);
         self.classify(&path, it.span, &args);
         walk::walk_new_expression(self, it);
     }
@@ -2703,6 +2763,8 @@ impl<'a> Visit<'a> for Scanner<'_, '_, '_, '_> {
     }
 
     fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        let value = self.resolver.arg_info(&it.right);
+        self.note_used_urls(&[value], &[Some(&it.right)]);
         let target = match &it.left {
             AssignmentTarget::AssignmentTargetIdentifier(ident) => {
                 if self.resolver.symbol(ident).is_none() {
@@ -4098,8 +4160,9 @@ mod tests {
             "({ a: o.cmd } = evil())",
             "for (o.cmd of evil()) {}",
         ] {
-            let source =
-                format!("const o = {{ cmd: 'ls', set() {{}} }}; {change}; Executor.execute(o.cmd)");
+            let source = format!(
+                "(() => {{ const o = {{ cmd: 'ls', set() {{}} }}; {change}; Executor.execute(o.cmd) }})()"
+            );
             assert_eq!(
                 severity_of(&source, "shell.exec"),
                 Some(Severity::High),
@@ -4111,7 +4174,7 @@ mod tests {
             "{ cmd: 'ls', [k]: evil() }",
             "{ get cmd() { return evil() } }",
         ] {
-            let source = format!("const o = {object}; Executor.execute(o.cmd)");
+            let source = format!("(() => {{ const o = {object}; Executor.execute(o.cmd) }})()");
             assert_eq!(
                 severity_of(&source, "shell.exec"),
                 Some(Severity::High),
@@ -4120,11 +4183,23 @@ mod tests {
         }
         assert_eq!(
             severity_of(
-                "const o = { cmd: 'ls' }; Executor.execute(o.cmd)",
+                "(() => { const o = { cmd: 'ls' }; Executor.execute(o.cmd) })()",
                 "shell.exec"
             ),
             Some(Severity::Low)
         );
+        // Another file can change these.
+        for source in [
+            "export const o = { cmd: 'ls' }; export function run() { Executor.execute(o.cmd) }",
+            "const o = { cmd: 'ls' }; export { o }; export function run() { Executor.execute(o.cmd) }",
+            "var o = { cmd: 'ls' }; function run() { Executor.execute(o.cmd) }",
+        ] {
+            assert_eq!(
+                severity_of(source, "shell.exec"),
+                Some(Severity::High),
+                "{source}"
+            );
+        }
     }
 
     #[test]
@@ -4140,6 +4215,7 @@ mod tests {
         for source in [
             "editorManager.editor.completers = [mine]",
             "editorManager.editor.completers = [...others, mine]",
+            "editorManager.editor.completers = [...(editorManager.editor.completers && [mine])]",
         ] {
             assert_eq!(severity_of(source, id), Some(Severity::Medium), "{source}");
         }

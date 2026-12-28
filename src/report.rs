@@ -98,8 +98,9 @@ pub struct Endpoint {
     pub example: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
-    /// Only the repository or author link of plugin.json, which bundlers copy
-    /// into the code, so not an address the plugin contacts.
+    /// The code only stores this, and it is the repository or author link of
+    /// plugin.json, which bundlers copy into the code. A use the scanner can't
+    /// follow is still possible, so this is a hint and never lowers a finding.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub metadata: bool,
 }

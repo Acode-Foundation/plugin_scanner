@@ -185,7 +185,8 @@ plugin as critical (`e.read()`, `n.copy()`, `window.cordova`, webpack's
   - `acode.require("fs")` stored in a variable
   - `window["ev" + "al"]`, `atob("ZXZhbA==")`
   - `plugin.id` of `const plugin = { id: "a.b" }` or `JSON.parse('{"id":"a.b"}')`,
-    as bundlers include plugin.json, if every use of the object only reads a field
+    as bundlers include plugin.json, if every use of the object only reads a field.
+    Top-level objects can be changed by other files, so only plugin ids are read from them
   - `String.fromCharCode(...)`, `[...].join("")`, `"lave".split("").reverse().join("")`
   - `(0, fn)(...)`, `fn.call(t, ...)`, `fn.apply(t, [...])`, `fn.bind(t)(...)`,
     `Reflect.apply(fn, t, [...])`

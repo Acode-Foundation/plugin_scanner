@@ -40,6 +40,7 @@ pub fn scan_archive(archive: &PluginArchive, options: ScanOptions, report: &mut 
 
     let mut reads_sensitive = Vec::new();
     let mut url_sources: Vec<(String, String)> = Vec::new();
+    let mut used_urls: Vec<String> = Vec::new();
     let mut embedded_wasm: Vec<(String, Vec<u8>)> = Vec::new();
 
     for file in archive.javascript_files() {
@@ -139,6 +140,7 @@ pub fn scan_archive(archive: &PluginArchive, options: ScanOptions, report: &mut 
         if facts.reads_sensitive_data || facts.listens_to_keys {
             reads_sensitive.push(name.clone());
         }
+        used_urls.extend(facts.used_urls);
         url_sources.extend(facts.urls.into_iter().map(|url| (name.clone(), url)));
         embedded_wasm.extend(
             facts
@@ -174,11 +176,14 @@ pub fn scan_archive(archive: &PluginArchive, options: ScanOptions, report: &mut 
     }
 
     check_starts(report);
-    let links = manifest
-        .as_ref()
-        .map(|manifest| manifest.links.as_slice())
-        .unwrap_or_default();
-    analyse_endpoints(report, &url_sources, links);
+    // A link that the code also uses may be contacted.
+    let links: Vec<String> = manifest
+        .iter()
+        .flat_map(|manifest| manifest.links.iter())
+        .filter(|link| !used_urls.iter().any(|url| same_page(link, url)))
+        .cloned()
+        .collect();
+    analyse_endpoints(report, &url_sources, &links);
     correlate(report, &reads_sensitive);
 
     report.files = archive.file_entries();
@@ -485,6 +490,14 @@ mod tests {
             repo,
             "const p = 'https://github.com/a/b'; fetch('https://github.com/a/b/raw/x.js')"
         ));
+        for used in [
+            "fetch('https://github.com/a/b')",
+            "const p = { repository: 'https://github.com/a/b' }; fetch(p.repository)",
+            "const u = 'https://github.com/a/b'; new WebSocket(u)",
+            "img.src = 'https://github.com/a/b'",
+        ] {
+            assert!(!metadata(repo, used), "{used}");
+        }
         // Any other site could receive data under the address of the link.
         assert!(!metadata(
             "https://evil.test/x",
