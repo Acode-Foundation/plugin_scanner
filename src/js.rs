@@ -249,6 +249,22 @@ impl Slot {
 }
 
 impl NativeHelper {
+    /// Bytes of text it holds itself.
+    fn text_bytes(&self) -> usize {
+        let args = match &self.args {
+            NativeArgs::List(slot) => std::slice::from_ref(slot),
+            NativeArgs::Items(items) => items.as_slice(),
+        };
+        [&self.service, &self.action]
+            .into_iter()
+            .chain(args)
+            .map(|slot| match slot {
+                Slot::Fixed(arg) => text_bytes(std::slice::from_ref(&**arg)),
+                Slot::Param(_) | Slot::Rest(_) => 0,
+            })
+            .sum()
+    }
+
     /// The arguments of the `cordova.exec` call that calling the helper with
     /// `args` makes.
     fn exec_args(&self, args: &[Arg]) -> Vec<Arg> {
@@ -276,10 +292,39 @@ fn count_args(args: &[Arg]) -> usize {
 fn text_bytes(args: &[Arg]) -> usize {
     args.iter()
         .map(|arg| {
-            arg.value.as_ref().map_or(0, String::len)
-                + arg.approx.as_ref().map_or(0, String::len)
-                + arg.variants.iter().map(String::len).sum::<usize>()
-                + text_bytes(&arg.elements)
+            // Every field is named, so that a new one can't be forgotten here.
+            let Arg {
+                value,
+                approx,
+                decoded: _,
+                remote: _,
+                is_function: _,
+                path,
+                elements,
+                field,
+                user_typed,
+                is_object: _,
+                object_keys,
+                fetch_url,
+                variants,
+                http_method,
+            } = arg;
+            [
+                value,
+                approx,
+                path,
+                field,
+                user_typed,
+                fetch_url,
+                http_method,
+            ]
+            .into_iter()
+            .flatten()
+            .chain(object_keys)
+            .chain(variants)
+            .map(String::len)
+            .sum::<usize>()
+                + text_bytes(elements)
         })
         .sum()
 }
@@ -1525,7 +1570,9 @@ impl AliasCollector<'_, '_> {
                             self.resolver.object_strings.insert(symbol, fields);
                         }
                     }
-                    if let Some(default) = self.resolver.user_typed(init) {
+                    if let Some(default) = self.resolver.user_typed(init)
+                        && self.resolver.keep(default.len())
+                    {
                         self.resolver.user_typed.insert(symbol, default);
                     }
                     if let Some(value) = self.resolver.fold(init) {
@@ -1538,7 +1585,9 @@ impl AliasCollector<'_, '_> {
                         self.resolver.approx_strings.insert(symbol, value);
                     }
                     let variants = self.resolver.variants(init);
-                    if !variants.is_empty() {
+                    if !variants.is_empty()
+                        && self.resolver.keep(variants.iter().map(String::len).sum())
+                    {
                         self.resolver.variant_strings.insert(symbol, variants);
                     }
                     let probe = self.resolver.probe(init);
@@ -1973,6 +2022,7 @@ fn collect_shell_wrappers(resolver: &mut Resolver<'_>, program: &oxc_ast::ast::P
     let mut found: HashMap<WrapperKey, (Wrapper, Vec<u32>)> = HashMap::new();
     for pass in 0..3 {
         let mut collector = WrapperCollector {
+            kept_bytes: resolver.kept_bytes,
             resolver,
             known: &found,
             owners: HashMap::new(),
@@ -2064,6 +2114,8 @@ struct WrapperCollector<'w, 'r, 's> {
     frames: Vec<WrapperFrame>,
     new: Vec<(WrapperKey, Wrapper, u32)>,
     native: Vec<(WrapperKey, NativeHelper, u32)>,
+    /// With those of the resolver, up to `MAX_KEPT_BYTES`.
+    kept_bytes: usize,
     uses: WrapperUses,
 }
 
@@ -2166,7 +2218,12 @@ impl WrapperCollector<'_, '_, '_> {
             uses_params.then(|| (owner.clone(), helper))
         });
         if let Some((owner, helper)) = found {
-            self.native.push((owner, helper, call.span.start));
+            // A helper that isn't kept is graded by the call inside it.
+            let kept = self.kept_bytes + helper.text_bytes();
+            if kept <= MAX_KEPT_BYTES {
+                self.kept_bytes = kept;
+                self.native.push((owner, helper, call.span.start));
+            }
         }
     }
 
@@ -4150,6 +4207,27 @@ mod tests {
                 "{source}"
             );
         }
+    }
+
+    #[test]
+    fn counts_all_text_kept_for_constants() {
+        let arg = Arg {
+            value: Some("1".into()),
+            approx: Some("1".into()),
+            path: Some("1".into()),
+            field: Some("1".into()),
+            user_typed: Some("1".into()),
+            object_keys: vec!["1".into()],
+            fetch_url: Some("1".into()),
+            variants: vec!["1".into()],
+            http_method: Some("1".into()),
+            ..Arg::default()
+        };
+        let list = Arg {
+            elements: vec![arg.clone()],
+            ..Arg::default()
+        };
+        assert_eq!(text_bytes(&[arg, list]), 18);
     }
 
     #[test]
