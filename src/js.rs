@@ -23,8 +23,9 @@ use oxc_ast::ast::{
     ConditionalExpression, Expression, FormalParameters, Function, FunctionBody,
     IdentifierReference, IfStatement, ImportExpression, LogicalExpression, LogicalOperator,
     MemberExpression, MethodDefinition, NewExpression, ObjectProperty, ObjectPropertyKind,
-    PropertyDefinition, SimpleAssignmentTarget, Statement, StaticMemberExpression, StringLiteral,
-    TemplateElement, TemplateLiteral, UnaryExpression, UnaryOperator, VariableDeclarator,
+    PropertyDefinition, PropertyKind, SimpleAssignmentTarget, Statement, StaticMemberExpression,
+    StringLiteral, TaggedTemplateExpression, TemplateElement, TemplateLiteral, UnaryExpression,
+    UnaryOperator, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
@@ -61,6 +62,21 @@ pub fn analyze(ctx: &mut RuleContext<'_>) -> ParseOutcome {
         counts: &mut resolver.method_definitions,
     }
     .visit_program(&parsed.program);
+    let mut reads = FieldReads {
+        resolver: &resolver,
+        counts: HashMap::new(),
+    };
+    reads.visit_program(&parsed.program);
+    resolver.read_only_objects = reads
+        .counts
+        .into_iter()
+        .filter(|(symbol, count)| {
+            !resolver.scoping.symbol_is_mutated(*symbol)
+                && usize::try_from(*count)
+                    == Ok(resolver.scoping.get_resolved_reference_ids(*symbol).len())
+        })
+        .map(|(symbol, _)| symbol)
+        .collect();
     // Several passes so aliases declared after first use, and getters that
     // return aliases (`getExecutor()`), still resolve.
     for _ in 0..3 {
@@ -152,6 +168,12 @@ struct Resolver<'s> {
     native_helpers: HashMap<WrapperKey, Vec<NativeHelper>>,
     /// Keys of object literals bound to a constant: `const o = { fetch: f }`.
     object_keys: HashMap<SymbolId, Vec<String>>,
+    /// Constants whose every use reads one field (`plugin.id`), so nothing can
+    /// change the object after it was made.
+    read_only_objects: HashSet<SymbolId>,
+    /// Text fields of those: `const plugin = { id: "a.b" }`, which is how
+    /// bundlers include plugin.json.
+    object_strings: HashMap<SymbolId, HashMap<String, String>>,
     /// `Arg::elements` of a constant: `const args = ["ls"]`.
     const_elements: HashMap<SymbolId, Vec<Arg>>,
     /// Bytes kept for constants so far, up to `MAX_KEPT_BYTES`.
@@ -227,6 +249,22 @@ impl Slot {
 }
 
 impl NativeHelper {
+    /// Bytes of text it holds itself.
+    fn text_bytes(&self) -> usize {
+        let args = match &self.args {
+            NativeArgs::List(slot) => std::slice::from_ref(slot),
+            NativeArgs::Items(items) => items.as_slice(),
+        };
+        [&self.service, &self.action]
+            .into_iter()
+            .chain(args)
+            .map(|slot| match slot {
+                Slot::Fixed(arg) => text_bytes(std::slice::from_ref(&**arg)),
+                Slot::Param(_) | Slot::Rest(_) => 0,
+            })
+            .sum()
+    }
+
     /// The arguments of the `cordova.exec` call that calling the helper with
     /// `args` makes.
     fn exec_args(&self, args: &[Arg]) -> Vec<Arg> {
@@ -254,10 +292,39 @@ fn count_args(args: &[Arg]) -> usize {
 fn text_bytes(args: &[Arg]) -> usize {
     args.iter()
         .map(|arg| {
-            arg.value.as_ref().map_or(0, String::len)
-                + arg.approx.as_ref().map_or(0, String::len)
-                + arg.variants.iter().map(String::len).sum::<usize>()
-                + text_bytes(&arg.elements)
+            // Every field is named, so that a new one can't be forgotten here.
+            let Arg {
+                value,
+                approx,
+                decoded: _,
+                remote: _,
+                is_function: _,
+                path,
+                elements,
+                field,
+                user_typed,
+                is_object: _,
+                object_keys,
+                fetch_url,
+                variants,
+                http_method,
+            } = arg;
+            [
+                value,
+                approx,
+                path,
+                field,
+                user_typed,
+                fetch_url,
+                http_method,
+            ]
+            .into_iter()
+            .flatten()
+            .chain(object_keys)
+            .chain(variants)
+            .map(String::len)
+            .sum::<usize>()
+                + text_bytes(elements)
         })
         .sum()
 }
@@ -334,6 +401,8 @@ impl<'s> Resolver<'s> {
             wrappers: HashMap::new(),
             native_helpers: HashMap::new(),
             object_keys: HashMap::new(),
+            read_only_objects: HashSet::new(),
+            object_strings: HashMap::new(),
             const_elements: HashMap::new(),
             kept_bytes: 0,
             covered: HashSet::new(),
@@ -510,6 +579,13 @@ impl<'s> Resolver<'s> {
                 left + &right
             }
             Expression::Identifier(ident) => self.strings.get(&self.symbol(ident)?)?.clone(),
+            Expression::StaticMemberExpression(member)
+                if self
+                    .local_function(&member.object)
+                    .is_some_and(|symbol| self.is_private(symbol)) =>
+            {
+                self.field_text(expr)?
+            }
             Expression::CallExpression(call) => self.fold_call(call, depth + 1)?,
             _ => return None,
         };
@@ -859,6 +935,11 @@ impl<'s> Resolver<'s> {
             } else {
                 None
             },
+            field: if value.is_none() {
+                self.field_text(expr)
+            } else {
+                None
+            },
             value,
             decoded: probe.decoded,
             remote: probe.remote,
@@ -1135,6 +1216,87 @@ impl<'s> Resolver<'s> {
         self.approx(call.arguments.first()?.as_expression()?, 0)
     }
 
+    /// Top-level names can be exported, and those of a plain script are shared
+    /// with every other script, so other files may change what they hold.
+    fn is_private(&self, symbol: SymbolId) -> bool {
+        self.scoping.symbol_scope_id(symbol) != self.scoping.root_scope_id()
+    }
+
+    /// The text a read-only object was made with, as far as this file shows.
+    /// Not proof of what it holds at runtime unless the object `is_private`,
+    /// so it may add a finding but never lower one.
+    fn field_text(&self, expr: &Expression<'_>) -> Option<String> {
+        let Expression::StaticMemberExpression(member) = expr.get_inner_expression() else {
+            return None;
+        };
+        self.object_strings
+            .get(&self.local_function(&member.object)?)?
+            .get(member.property.name.as_str())
+            .cloned()
+    }
+
+    /// Whether `expr` is the list at `target`, possibly filtered or copied:
+    /// `(editor.completers || []).filter(…)`.
+    fn is_list_from(&self, expr: &Expression<'_>, target: &str) -> bool {
+        match expr.get_inner_expression() {
+            // `list && other` is `other`, so only fallbacks keep the list.
+            Expression::LogicalExpression(logical) => {
+                logical.operator != LogicalOperator::And && self.is_list_from(&logical.left, target)
+            }
+            Expression::CallExpression(call) => matches!(
+                call.callee.get_inner_expression(),
+                Expression::StaticMemberExpression(member)
+                    if matches!(member.property.name.as_str(), "filter" | "slice")
+                        && self.is_list_from(&member.object, target)
+            ),
+            other => self.resolve(other).as_deref() == Some(target),
+        }
+    }
+
+    /// Text fields of an object literal or of `JSON.parse('{…}')` (webpack).
+    /// Empty when a spread, a computed key, or a getter could decide a field.
+    fn text_fields(&self, expr: &Expression<'_>) -> HashMap<String, String> {
+        let mut fields = HashMap::new();
+        match expr.get_inner_expression() {
+            Expression::ObjectExpression(object) => {
+                for property in &object.properties {
+                    let ObjectPropertyKind::ObjectProperty(property) = property else {
+                        return HashMap::new();
+                    };
+                    let Some(key) = property.key.static_name() else {
+                        return HashMap::new();
+                    };
+                    if property.kind != PropertyKind::Init {
+                        return HashMap::new();
+                    }
+                    // The last one wins, also when its value is unknown.
+                    match self.fold(&property.value) {
+                        Some(value) => fields.insert(key.to_string(), value),
+                        None => fields.remove(key.as_ref()),
+                    };
+                }
+            }
+            Expression::CallExpression(call)
+                if call.arguments.len() == 1
+                    && self.resolve(&call.callee).as_deref() == Some("JSON.parse") =>
+            {
+                let json = call.arguments[0]
+                    .as_expression()
+                    .and_then(|expr| self.fold(expr))
+                    .and_then(|text| serde_json::from_str(&text).ok());
+                if let Some(serde_json::Value::Object(object)) = json {
+                    for (key, value) in object {
+                        if let serde_json::Value::String(value) = value {
+                            fields.insert(key, value);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        fields
+    }
+
     /// Constant value of `field` in an object literal.
     fn object_field(&self, expr: &Expression<'_>, field: &str) -> Option<String> {
         let Expression::ObjectExpression(object) = expr.get_inner_expression() else {
@@ -1398,7 +1560,19 @@ impl AliasCollector<'_, '_> {
                     if !keys.is_empty() && self.resolver.keep(keys.iter().map(String::len).sum()) {
                         self.resolver.object_keys.insert(symbol, keys);
                     }
-                    if let Some(default) = self.resolver.user_typed(init) {
+                    if self.resolver.read_only_objects.contains(&symbol) {
+                        let fields = self.resolver.text_fields(init);
+                        if !fields.is_empty()
+                            && self
+                                .resolver
+                                .keep(fields.iter().map(|(k, v)| k.len() + v.len()).sum())
+                        {
+                            self.resolver.object_strings.insert(symbol, fields);
+                        }
+                    }
+                    if let Some(default) = self.resolver.user_typed(init)
+                        && self.resolver.keep(default.len())
+                    {
                         self.resolver.user_typed.insert(symbol, default);
                     }
                     if let Some(value) = self.resolver.fold(init) {
@@ -1411,7 +1585,9 @@ impl AliasCollector<'_, '_> {
                         self.resolver.approx_strings.insert(symbol, value);
                     }
                     let variants = self.resolver.variants(init);
-                    if !variants.is_empty() {
+                    if !variants.is_empty()
+                        && self.resolver.keep(variants.iter().map(String::len).sum())
+                    {
                         self.resolver.variant_strings.insert(symbol, variants);
                     }
                     let probe = self.resolver.probe(init);
@@ -1771,6 +1947,50 @@ impl<'a> Visit<'a> for MethodCounter<'_> {
     }
 }
 
+/// Counts the uses of a constant that only read a field: `plugin.id`. Writes
+/// are assignment targets, which are no expressions. Calls (`o.set()`) and
+/// `delete o.id` are, but may change the object, so they are taken off again.
+struct FieldReads<'r, 's> {
+    resolver: &'r Resolver<'s>,
+    counts: HashMap<SymbolId, i64>,
+}
+
+impl FieldReads<'_, '_> {
+    fn count(&mut self, expr: &Expression<'_>, change: i64) {
+        if let Expression::StaticMemberExpression(member) = expr.get_inner_expression()
+            && let Some(symbol) = self.resolver.local_function(&member.object)
+        {
+            *self.counts.entry(symbol).or_default() += change;
+        }
+    }
+}
+
+impl<'a> Visit<'a> for FieldReads<'_, '_> {
+    fn visit_expression(&mut self, it: &Expression<'a>) {
+        if matches!(it, Expression::StaticMemberExpression(_)) {
+            self.count(it, 1);
+        }
+        walk::walk_expression(self, it);
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        self.count(&it.callee, -1);
+        walk::walk_call_expression(self, it);
+    }
+
+    fn visit_tagged_template_expression(&mut self, it: &TaggedTemplateExpression<'a>) {
+        self.count(&it.tag, -1);
+        walk::walk_tagged_template_expression(self, it);
+    }
+
+    fn visit_unary_expression(&mut self, it: &UnaryExpression<'a>) {
+        if it.operator == UnaryOperator::Delete {
+            self.count(&it.argument, -1);
+        }
+        walk::walk_unary_expression(self, it);
+    }
+}
+
 /// Counts uses of a function as text: `fn.toString()`.
 struct SerializedCounter<'r, 's> {
     resolver: &'r Resolver<'s>,
@@ -1802,6 +2022,7 @@ fn collect_shell_wrappers(resolver: &mut Resolver<'_>, program: &oxc_ast::ast::P
     let mut found: HashMap<WrapperKey, (Wrapper, Vec<u32>)> = HashMap::new();
     for pass in 0..3 {
         let mut collector = WrapperCollector {
+            kept_bytes: resolver.kept_bytes,
             resolver,
             known: &found,
             owners: HashMap::new(),
@@ -1893,6 +2114,8 @@ struct WrapperCollector<'w, 'r, 's> {
     frames: Vec<WrapperFrame>,
     new: Vec<(WrapperKey, Wrapper, u32)>,
     native: Vec<(WrapperKey, NativeHelper, u32)>,
+    /// With those of the resolver, up to `MAX_KEPT_BYTES`.
+    kept_bytes: usize,
     uses: WrapperUses,
 }
 
@@ -1995,7 +2218,12 @@ impl WrapperCollector<'_, '_, '_> {
             uses_params.then(|| (owner.clone(), helper))
         });
         if let Some((owner, helper)) = found {
-            self.native.push((owner, helper, call.span.start));
+            // A helper that isn't kept is graded by the call inside it.
+            let kept = self.kept_bytes + helper.text_bytes();
+            if kept <= MAX_KEPT_BYTES {
+                self.kept_bytes = kept;
+                self.native.push((owner, helper, call.span.start));
+            }
         }
     }
 
@@ -2260,8 +2488,29 @@ impl Scanner<'_, '_, '_, '_> {
             _ => vec![Arg {
                 value: None,
                 approx: None,
+                field: None,
                 ..self.resolver.arg_info(expr)
             }],
+        }
+    }
+
+    /// Notes links of plugin.json that are handed to something instead of only
+    /// being stored. Only the links are kept: code can pass far more text around
+    /// than its own size.
+    fn note_used_links(&mut self, args: &[Arg]) {
+        if self.ctx.links.is_empty() {
+            return;
+        }
+        for arg in args {
+            let texts = arg.text().into_iter().chain(arg.field.as_deref());
+            for text in texts.chain(arg.variants.iter().map(String::as_str)) {
+                for link in self.ctx.links {
+                    if rules::same_page(link, text) {
+                        self.ctx.facts.used_links.insert(link.clone());
+                    }
+                }
+            }
+            self.note_used_links(&arg.elements);
         }
     }
 
@@ -2322,6 +2571,26 @@ impl Scanner<'_, '_, '_, '_> {
     }
 
     fn classify_assignment(&mut self, span: Span, target: &str, value: &Expression<'_>) {
+        // `editor.completers = [...editor.completers, mine]` is how plugins add
+        // autocomplete to the old editor.
+        if target == "editorManager.editor.completers"
+            && let Expression::ArrayExpression(array) = value.get_inner_expression()
+            && array.elements.iter().any(|element| {
+                matches!(element, ArrayExpressionElement::SpreadElement(spread)
+                    if self.resolver.is_list_from(&spread.argument, target))
+            })
+        {
+            let finding = self.ctx.finding(
+                "tampering.editor_manager",
+                Severity::Low,
+                Category::Tampering,
+                Some(span),
+                "Adds to the editor's autocomplete list, starting from the existing one",
+                format!("extends {target}"),
+            );
+            self.ctx.push(finding.keyed(format!("{target}:extends")));
+            return;
+        }
         rules::classify_tamper_target(self.ctx, span, target, "assigns");
         if target == "location" || target.starts_with("location.") {
             let info = self.resolver.arg_info(value);
@@ -2406,6 +2675,7 @@ impl<'a> Visit<'a> for Scanner<'_, '_, '_, '_> {
             .iter()
             .map(|argument| self.resolver.argument_info(argument))
             .collect();
+        self.note_used_links(&args);
         if self.resolver.covered.contains(&it.span.start) {
             // A sink inside a helper whose every call was graded on its own.
         } else if let Some(wrapper) =
@@ -2530,6 +2800,7 @@ impl<'a> Visit<'a> for Scanner<'_, '_, '_, '_> {
             .iter()
             .map(|argument| self.resolver.argument_info(argument))
             .collect();
+        self.note_used_links(&args);
         self.classify(&path, it.span, &args);
         walk::walk_new_expression(self, it);
     }
@@ -2541,6 +2812,8 @@ impl<'a> Visit<'a> for Scanner<'_, '_, '_, '_> {
     }
 
     fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        let value = self.resolver.arg_info(&it.right);
+        self.note_used_links(&[value]);
         let target = match &it.left {
             AssignmentTarget::AssignmentTargetIdentifier(ident) => {
                 if self.resolver.symbol(ident).is_none() {
@@ -3901,6 +4174,134 @@ mod tests {
                 Some(Severity::High),
                 "{source}"
             );
+        }
+    }
+
+    #[test]
+    fn follows_the_id_of_a_bundled_manifest() {
+        let mismatch = |source: &str| {
+            findings_for(source, Some("dev.real.plugin"))
+                .contains(&("tampering.other_plugin".to_string(), Severity::High))
+        };
+        for source in [
+            "var E={id:'com.old.id',keywords:['x']};acode.setPluginInit(E.id,init);s.value[E.id]=1",
+            "const p=JSON.parse('{\"id\":\"com.old.id\"}');acode.setPluginInit(p.id,init)",
+            "acode.setPluginInit(p.id,init);var p={id:'dev.real.plugin',id:'com.old.id'}",
+            "const p={id:'com.old.id'};acode.setPluginInit.call(acode,p.id,init)",
+            "const p={id:'com.old.id'};acode.setPluginInit.apply(acode,[p.id,init])",
+            "const p={id:'com.old.id'};Reflect.apply(acode.setPluginInit,acode,[p.id,init])",
+            "const p={id:'com.old.id'};acode.setPluginUnmount(p.id,stop)",
+            "const p={id:'com.old.id'};acode.unmountPlugin(p.id)",
+        ] {
+            assert!(mismatch(source), "{source}");
+        }
+        assert!(!mismatch(
+            "var E={id:'dev.real.plugin'};acode.setPluginInit(E.id,init)"
+        ));
+        // Another file can change the id, so these don't make the unload fine.
+        for id in ["dev.real.plugin", "com.example.plugin"] {
+            let source = format!("const p={{id:'{id}'}};acode.unmountPlugin(p.id)");
+            assert!(
+                findings_for(&source, Some("dev.real.plugin"))
+                    .contains(&("tampering.unmount_dynamic".to_string(), Severity::Medium)),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn counts_all_text_kept_for_constants() {
+        let arg = Arg {
+            value: Some("1".into()),
+            approx: Some("1".into()),
+            path: Some("1".into()),
+            field: Some("1".into()),
+            user_typed: Some("1".into()),
+            object_keys: vec!["1".into()],
+            fetch_url: Some("1".into()),
+            variants: vec!["1".into()],
+            http_method: Some("1".into()),
+            ..Arg::default()
+        };
+        let list = Arg {
+            elements: vec![arg.clone()],
+            ..Arg::default()
+        };
+        assert_eq!(text_bytes(&[arg, list]), 18);
+    }
+
+    #[test]
+    fn does_not_trust_objects_that_can_change() {
+        for change in [
+            "o.cmd = evil()",
+            "o['cmd'] = evil()",
+            "Object.assign(o, evil())",
+            "delete o.cmd",
+            "o.set()",
+            "o.set`x`",
+            "const p = o; p.cmd = evil()",
+            "[o.cmd] = evil()",
+            "({ a: o.cmd } = evil())",
+            "for (o.cmd of evil()) {}",
+        ] {
+            let source = format!(
+                "(() => {{ const o = {{ cmd: 'ls', set() {{}} }}; {change}; Executor.execute(o.cmd) }})()"
+            );
+            assert_eq!(
+                severity_of(&source, "shell.exec"),
+                Some(Severity::High),
+                "{source}"
+            );
+        }
+        for object in [
+            "{ cmd: 'ls', ...evil() }",
+            "{ cmd: 'ls', [k]: evil() }",
+            "{ get cmd() { return evil() } }",
+        ] {
+            let source = format!("(() => {{ const o = {object}; Executor.execute(o.cmd) }})()");
+            assert_eq!(
+                severity_of(&source, "shell.exec"),
+                Some(Severity::High),
+                "{source}"
+            );
+        }
+        assert_eq!(
+            severity_of(
+                "(() => { const o = { cmd: 'ls' }; Executor.execute(o.cmd) })()",
+                "shell.exec"
+            ),
+            Some(Severity::Low)
+        );
+        // Another file can change these.
+        for source in [
+            "export const o = { cmd: 'ls' }; export function run() { Executor.execute(o.cmd) }",
+            "const o = { cmd: 'ls' }; export { o }; export function run() { Executor.execute(o.cmd) }",
+            "var o = { cmd: 'ls' }; function run() { Executor.execute(o.cmd) }",
+        ] {
+            assert_eq!(
+                severity_of(source, "shell.exec"),
+                Some(Severity::High),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn extending_the_completers_is_low() {
+        let id = "tampering.editor_manager";
+        assert_eq!(
+            severity_of(
+                "const s = editorManager.editor; s.completers = [...(s.completers || []).filter(c => !c.mine), mine]",
+                id
+            ),
+            Some(Severity::Low)
+        );
+        for source in [
+            "editorManager.editor.completers = [mine]",
+            "editorManager.editor.completers = [...others, mine]",
+            "editorManager.editor.completers = [...(editorManager.editor.completers && [mine])]",
+        ] {
+            assert_eq!(severity_of(source, id), Some(Severity::Medium), "{source}");
         }
     }
 

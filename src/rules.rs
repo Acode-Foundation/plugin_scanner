@@ -10,6 +10,7 @@
 //! - Medium: worth disclosing to users, normal for some plugins.
 //! - Low / Info: inventory. Never blocks anything on its own.
 
+use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 use base64::Engine;
@@ -100,6 +101,9 @@ const BASE64_PAYLOAD_MIN_LEN: usize = 200;
 pub struct FileFacts {
     /// Every http(s)/ws(s) URL that appears in a string.
     pub urls: Vec<String>,
+    /// Links of plugin.json that are passed to a call or assigned, not only
+    /// stored in an object.
+    pub used_links: BTreeSet<String>,
     pub required_modules: Vec<String>,
     pub defined_modules: Vec<String>,
     /// Reads data worth stealing: files, editor text, cookies, purchases, clipboard.
@@ -139,6 +143,8 @@ pub struct RuleContext<'a> {
     pub file: &'a str,
     pub source: &'a str,
     pub plugin_id: Option<&'a str>,
+    /// Repository and author links of plugin.json.
+    pub links: &'a [String],
     /// Installed path of the script Acode loads, when known.
     pub entry: Option<&'a str>,
     /// The code being visited runs in a page of the plugin's own, so `location`
@@ -161,6 +167,7 @@ impl<'a> RuleContext<'a> {
             file,
             source,
             plugin_id,
+            links: &[],
             entry: None,
             own_page: None,
             missing_globals: Vec::new(),
@@ -260,6 +267,9 @@ pub struct Arg {
     /// Items of a short array literal, or the service, action, and arguments
     /// of a native bridge message.
     pub elements: Vec<Arg>,
+    /// Text of a field of an object that other files may change. It can add a
+    /// finding, but must never lower one.
+    pub field: Option<String>,
     /// The user typed this into a prompt whose default value is given here.
     pub user_typed: Option<String>,
     /// An object literal, e.g. fetch options.
@@ -1197,6 +1207,7 @@ pub fn classify_code_string(ctx: &mut RuleContext<'_>, span: Span, code: &str) {
     // A function body may `return`, which a script can't.
     let source = format!("(function(){{{code}\n}})()");
     let mut inner = RuleContext::new(ctx.file, &source, ctx.plugin_id);
+    inner.links = ctx.links;
     inner.entry = ctx.entry;
     inner.code_depth = ctx.code_depth + 1;
     inner.missing_globals = ctx.missing_globals.clone();
@@ -1216,6 +1227,7 @@ pub fn classify_code_string(ctx: &mut RuleContext<'_>, span: Span, code: &str) {
         }
     }
     ctx.facts.urls.extend(facts.urls);
+    ctx.facts.used_links.extend(facts.used_links);
     ctx.facts.required_modules.extend(facts.required_modules);
     ctx.facts.defined_modules.extend(facts.defined_modules);
     ctx.facts.reads_sensitive_data |= facts.reads_sensitive_data;
@@ -2710,12 +2722,24 @@ fn classify_define(ctx: &mut RuleContext<'_>, call: &Call<'_>) {
 
 fn classify_lifecycle(ctx: &mut RuleContext<'_>, call: &Call<'_>) {
     let method = call.path.trim_start_matches("acode.");
-    match (call.arg_value(0), ctx.plugin_id) {
+    let is_example = |id: &str| {
+        id.split('.')
+            .any(|part| part.eq_ignore_ascii_case("example"))
+    };
+    let id = call.arg_value(0).or_else(|| {
+        let id = call.args.first()?.field.as_deref()?;
+        // An unload of an unknown plugin is worse than one of these.
+        let harmless = ctx
+            .plugin_id
+            .is_none_or(|own| id.eq_ignore_ascii_case(own) || is_example(id));
+        (method != "unmountPlugin" || !harmless).then_some(id)
+    });
+    match (id, ctx.plugin_id) {
         // Left over from the docs or a template: no published plugin has this
         // id, so nothing is tampered with. The plugin just never starts.
         (Some(id), Some(own))
             if !id.eq_ignore_ascii_case(own)
-                && id.split('.').any(|part| part.eq_ignore_ascii_case("example")) =>
+                && is_example(id) =>
         {
             ctx.push(
                 ctx.finding(
@@ -2735,7 +2759,11 @@ fn classify_lifecycle(ctx: &mut RuleContext<'_>, call: &Call<'_>) {
                 Severity::High,
                 Category::Tampering,
                 Some(call.span),
-                "Registers or unloads lifecycle hooks for a different plugin id",
+                if method == "unmountPlugin" {
+                    "Unloads a different plugin"
+                } else {
+                    "Registers under a different id than plugin.json, so it may not start or may replace another plugin's hooks"
+                },
                 format!("{method}({id:?}), plugin id is {own:?}"),
             )
             .keyed(id.to_ascii_lowercase()),
@@ -3516,6 +3544,16 @@ pub fn looks_like_javascript(text: &str) -> bool {
 
 pub fn contains_script_tag(html: &str) -> bool {
     html.to_ascii_lowercase().contains("<script")
+}
+
+/// `https://host/a`, `…/a/` and `…/a.git` are one page.
+pub fn same_page(a: &str, b: &str) -> bool {
+    let page = |url: &str| -> usize {
+        let url = url.trim_end_matches('/');
+        url.strip_suffix(".git").unwrap_or(url).len()
+    };
+    let (a, b) = (a.trim(), b.trim());
+    a[..page(a)].eq_ignore_ascii_case(&b[..page(b)])
 }
 
 pub fn is_remote_url(value: &str) -> bool {

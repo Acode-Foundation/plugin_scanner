@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use oxc_span::Span;
 
@@ -40,6 +43,11 @@ pub fn scan_archive(archive: &PluginArchive, options: ScanOptions, report: &mut 
 
     let mut reads_sensitive = Vec::new();
     let mut url_sources: Vec<(String, String)> = Vec::new();
+    let links = manifest
+        .as_ref()
+        .map(|manifest| manifest.links.as_slice())
+        .unwrap_or_default();
+    let mut used_links = BTreeSet::new();
     let mut embedded_wasm: Vec<(String, Vec<u8>)> = Vec::new();
 
     for file in archive.javascript_files() {
@@ -109,6 +117,7 @@ pub fn scan_archive(archive: &PluginArchive, options: ScanOptions, report: &mut 
         };
 
         let mut ctx = RuleContext::new(&name, &source, plugin_id.as_deref());
+        ctx.links = links;
         ctx.entry = entry.as_deref();
         ctx.own_page = is_html.then(|| Span::new(0, source.len() as u32));
         let outcome = js::analyze(&mut ctx);
@@ -139,6 +148,7 @@ pub fn scan_archive(archive: &PluginArchive, options: ScanOptions, report: &mut 
         if facts.reads_sensitive_data || facts.listens_to_keys {
             reads_sensitive.push(name.clone());
         }
+        used_links.extend(facts.used_links);
         url_sources.extend(facts.urls.into_iter().map(|url| (name.clone(), url)));
         embedded_wasm.extend(
             facts
@@ -156,6 +166,7 @@ pub fn scan_archive(archive: &PluginArchive, options: ScanOptions, report: &mut 
             if file_is_script(file) {
                 let source = String::from_utf8_lossy(&file.bytes);
                 let mut ctx = RuleContext::new(&file.path, &source, plugin_id.as_deref());
+                ctx.links = links;
                 rules::scan_shell_script(&mut ctx);
                 url_sources.extend(
                     std::mem::take(&mut ctx.facts.urls)
@@ -173,7 +184,14 @@ pub fn scan_archive(archive: &PluginArchive, options: ScanOptions, report: &mut 
         wasm::analyze(name, bytes, true, report, &mut url_sources);
     }
 
-    analyse_endpoints(report, &url_sources);
+    check_starts(report);
+    // A link that the code also uses may be contacted.
+    let links: Vec<String> = links
+        .iter()
+        .filter(|link| !used_links.contains(*link))
+        .cloned()
+        .collect();
+    analyse_endpoints(report, &url_sources, &links);
     correlate(report, &reads_sensitive);
 
     report.files = archive.file_entries();
@@ -190,7 +208,40 @@ fn file_is_script(file: &archive::ArchiveFile) -> bool {
     ) && rules::is_shell_script(&file.path, &file.bytes)
 }
 
-fn analyse_endpoints(report: &mut Report, urls: &[(String, String)]) {
+/// Acode runs only the function registered with `setPluginInit`. The name is
+/// looked up as text, because it may be called in ways that can't be resolved.
+fn check_starts(report: &mut Report) {
+    let entry = report
+        .plugin
+        .as_ref()
+        .and_then(|plugin| plugin.entry.clone());
+    let Some(entry) = entry.filter(|entry| report.sources.contains_key(entry)) else {
+        return;
+    };
+    if !report.verdict.complete
+        || report
+            .sources
+            .values()
+            .any(|source| source.contains("setPluginInit"))
+    {
+        return;
+    }
+    report.push(
+        Finding::new(
+            "acode.no_plugin_init",
+            Severity::Medium,
+            Category::AcodeApi,
+            "Never calls acode.setPluginInit, so Acode loads the script but starts nothing",
+            "no setPluginInit in any script",
+        )
+        .with_file(entry),
+    );
+}
+
+/// Sites that only show code and profiles, so a link there can't receive data.
+const CODE_HOSTS: &[&str] = &["github.com", "gitlab.com", "codeberg.org", "bitbucket.org"];
+
+fn analyse_endpoints(report: &mut Report, urls: &[(String, String)], links: &[String]) {
     let mut endpoints: BTreeMap<String, Endpoint> = BTreeMap::new();
     for (file, url) in urls {
         let Some(host) = rules::host_of(url) else {
@@ -205,7 +256,9 @@ fn analyse_endpoints(report: &mut Report, urls: &[(String, String)]) {
             count: 0,
             example: rules::shorten(url, 160),
             tags: Vec::new(),
+            metadata: CODE_HOSTS.contains(&host.as_str()),
         });
+        endpoint.metadata &= links.iter().any(|link| rules::same_page(link, url));
         endpoint.count += 1;
         if let Some(risk) = risk {
             if !endpoint.tags.contains(&risk.tag.to_string()) {
@@ -403,6 +456,55 @@ mod tests {
     );
     const ICON: (&str, &[u8]) = ("icon.png", b"\x89PNG");
     const README: (&str, &[u8]) = ("readme.md", b"# P");
+
+    #[test]
+    fn a_plugin_without_init_is_reported() {
+        let has = |code: &[u8]| {
+            scan(&[MANIFEST, ICON, README, ("main.js", code)]).has("acode.no_plugin_init")
+        };
+        assert!(has(b"console.log('hi')"));
+        assert!(!has(b"acode.setPluginInit('com.example.p', () => {})"));
+        assert!(!has(b"api()['setPluginInit'](id(), () => {})"));
+    }
+
+    #[test]
+    fn links_of_the_manifest_are_not_contacted_hosts() {
+        let metadata = |repository: &str, code: &str| {
+            let manifest = format!(
+                r#"{{"id":"com.example.p","name":"P","main":"main.js","version":"1.0.0","repository":"{repository}"}}"#
+            );
+            let report = scan(&[
+                ("plugin.json", manifest.as_bytes()),
+                ICON,
+                README,
+                ("main.js", code.as_bytes()),
+            ]);
+            report.endpoints[0].metadata
+        };
+        let repo = "https://github.com/a/b";
+        assert!(metadata(
+            repo,
+            "const p = { repository: 'https://github.com/a/b.git' }"
+        ));
+        assert!(!metadata(
+            repo,
+            "const p = 'https://github.com/a/b'; fetch('https://github.com/a/b/raw/x.js')"
+        ));
+        for used in [
+            "fetch('https://github.com/a/b')",
+            "const p = { repository: 'https://github.com/a/b' }; fetch(p.repository)",
+            "const u = 'https://github.com/a/b'; new WebSocket(u)",
+            "img.src = 'https://github.com/a/b'",
+            "fetch.apply(null, ['https://github.com/A/b.git'])",
+        ] {
+            assert!(!metadata(repo, used), "{used}");
+        }
+        // Any other site could receive data under the address of the link.
+        assert!(!metadata(
+            "https://evil.test/x",
+            "fetch('https://evil.test/x')"
+        ));
+    }
 
     #[test]
     fn typical_editor_plugin_passes() {

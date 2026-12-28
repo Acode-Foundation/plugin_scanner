@@ -7,7 +7,7 @@ use crate::severity::{Category, Confidence, Severity};
 /// Bumped whenever the JSON shape changes incompatibly.
 pub const SCHEMA_VERSION: u32 = 2;
 /// Bumped whenever rules or severities change, so stored reports can be rescanned.
-pub const RULES_VERSION: &str = "2026.12.1";
+pub const RULES_VERSION: &str = "2026.12.2";
 
 /// Upper bound on extra source locations kept per aggregated finding.
 const MAX_LOCATIONS: usize = 8;
@@ -98,6 +98,11 @@ pub struct Endpoint {
     pub example: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// The code only stores this, and it is the repository or author link of
+    /// plugin.json, which bundlers copy into the code. A use the scanner can't
+    /// follow is still possible, so this is a hint and never lowers a finding.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub metadata: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
