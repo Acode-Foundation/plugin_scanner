@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use oxc_span::Span;
 
@@ -40,7 +43,11 @@ pub fn scan_archive(archive: &PluginArchive, options: ScanOptions, report: &mut 
 
     let mut reads_sensitive = Vec::new();
     let mut url_sources: Vec<(String, String)> = Vec::new();
-    let mut used_urls: Vec<String> = Vec::new();
+    let links = manifest
+        .as_ref()
+        .map(|manifest| manifest.links.as_slice())
+        .unwrap_or_default();
+    let mut used_links = BTreeSet::new();
     let mut embedded_wasm: Vec<(String, Vec<u8>)> = Vec::new();
 
     for file in archive.javascript_files() {
@@ -110,6 +117,7 @@ pub fn scan_archive(archive: &PluginArchive, options: ScanOptions, report: &mut 
         };
 
         let mut ctx = RuleContext::new(&name, &source, plugin_id.as_deref());
+        ctx.links = links;
         ctx.entry = entry.as_deref();
         ctx.own_page = is_html.then(|| Span::new(0, source.len() as u32));
         let outcome = js::analyze(&mut ctx);
@@ -140,7 +148,7 @@ pub fn scan_archive(archive: &PluginArchive, options: ScanOptions, report: &mut 
         if facts.reads_sensitive_data || facts.listens_to_keys {
             reads_sensitive.push(name.clone());
         }
-        used_urls.extend(facts.used_urls);
+        used_links.extend(facts.used_links);
         url_sources.extend(facts.urls.into_iter().map(|url| (name.clone(), url)));
         embedded_wasm.extend(
             facts
@@ -158,6 +166,7 @@ pub fn scan_archive(archive: &PluginArchive, options: ScanOptions, report: &mut 
             if file_is_script(file) {
                 let source = String::from_utf8_lossy(&file.bytes);
                 let mut ctx = RuleContext::new(&file.path, &source, plugin_id.as_deref());
+                ctx.links = links;
                 rules::scan_shell_script(&mut ctx);
                 url_sources.extend(
                     std::mem::take(&mut ctx.facts.urls)
@@ -177,10 +186,9 @@ pub fn scan_archive(archive: &PluginArchive, options: ScanOptions, report: &mut 
 
     check_starts(report);
     // A link that the code also uses may be contacted.
-    let links: Vec<String> = manifest
+    let links: Vec<String> = links
         .iter()
-        .flat_map(|manifest| manifest.links.iter())
-        .filter(|link| !used_urls.iter().any(|url| same_page(link, url)))
+        .filter(|link| !used_links.contains(*link))
         .cloned()
         .collect();
     analyse_endpoints(report, &url_sources, &links);
@@ -233,14 +241,6 @@ fn check_starts(report: &mut Report) {
 /// Sites that only show code and profiles, so a link there can't receive data.
 const CODE_HOSTS: &[&str] = &["github.com", "gitlab.com", "codeberg.org", "bitbucket.org"];
 
-fn same_page(a: &str, b: &str) -> bool {
-    let page = |url: &str| {
-        let url = url.trim_end_matches('/');
-        url.strip_suffix(".git").unwrap_or(url).to_ascii_lowercase()
-    };
-    page(a) == page(b)
-}
-
 fn analyse_endpoints(report: &mut Report, urls: &[(String, String)], links: &[String]) {
     let mut endpoints: BTreeMap<String, Endpoint> = BTreeMap::new();
     for (file, url) in urls {
@@ -258,7 +258,7 @@ fn analyse_endpoints(report: &mut Report, urls: &[(String, String)], links: &[St
             tags: Vec::new(),
             metadata: CODE_HOSTS.contains(&host.as_str()),
         });
-        endpoint.metadata &= links.iter().any(|link| same_page(link, url));
+        endpoint.metadata &= links.iter().any(|link| rules::same_page(link, url));
         endpoint.count += 1;
         if let Some(risk) = risk {
             if !endpoint.tags.contains(&risk.tag.to_string()) {
@@ -495,6 +495,7 @@ mod tests {
             "const p = { repository: 'https://github.com/a/b' }; fetch(p.repository)",
             "const u = 'https://github.com/a/b'; new WebSocket(u)",
             "img.src = 'https://github.com/a/b'",
+            "fetch.apply(null, ['https://github.com/A/b.git'])",
         ] {
             assert!(!metadata(repo, used), "{used}");
         }

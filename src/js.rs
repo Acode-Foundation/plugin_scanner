@@ -890,6 +890,11 @@ impl<'s> Resolver<'s> {
             } else {
                 None
             },
+            field: if value.is_none() {
+                self.field_text(expr)
+            } else {
+                None
+            },
             value,
             decoded: probe.decoded,
             remote: probe.remote,
@@ -2426,32 +2431,29 @@ impl Scanner<'_, '_, '_, '_> {
             _ => vec![Arg {
                 value: None,
                 approx: None,
+                field: None,
                 ..self.resolver.arg_info(expr)
             }],
         }
     }
 
-    /// Notes URLs that are handed to something instead of only being stored.
-    fn note_used_urls(&mut self, args: &[Arg], exprs: &[Option<&Expression<'_>>]) {
-        for arg in args {
-            let texts = arg
-                .text()
-                .into_iter()
-                .chain(arg.variants.iter().map(String::as_str));
-            self.ctx.facts.used_urls.extend(
-                texts
-                    .filter(|text| rules::is_remote_url(text))
-                    .map(str::to_string),
-            );
+    /// Notes links of plugin.json that are handed to something instead of only
+    /// being stored. Only the links are kept: code can pass far more text around
+    /// than its own size.
+    fn note_used_links(&mut self, args: &[Arg]) {
+        if self.ctx.links.is_empty() {
+            return;
         }
-        for text in exprs
-            .iter()
-            .flatten()
-            .filter_map(|expr| self.resolver.field_text(expr))
-        {
-            if rules::is_remote_url(&text) {
-                self.ctx.facts.used_urls.push(text);
+        for arg in args {
+            let texts = arg.text().into_iter().chain(arg.field.as_deref());
+            for text in texts.chain(arg.variants.iter().map(String::as_str)) {
+                for link in self.ctx.links {
+                    if rules::same_page(link, text) {
+                        self.ctx.facts.used_links.insert(link.clone());
+                    }
+                }
             }
+            self.note_used_links(&arg.elements);
         }
     }
 
@@ -2611,21 +2613,12 @@ impl Scanner<'_, '_, '_, '_> {
 impl<'a> Visit<'a> for Scanner<'_, '_, '_, '_> {
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
         let path = self.callee_path(&it.callee);
-        let mut args: Vec<Arg> = it
+        let args: Vec<Arg> = it
             .arguments
             .iter()
             .map(|argument| self.resolver.argument_info(argument))
             .collect();
-        let exprs: Vec<_> = it.arguments.iter().map(Argument::as_expression).collect();
-        self.note_used_urls(&args, &exprs);
-        if matches!(
-            path.as_str(),
-            "acode.setPluginInit" | "acode.setPluginUnmount"
-        ) && let Some(id) = args.first_mut()
-            && id.value.is_none()
-        {
-            id.value = exprs[0].and_then(|expr| self.resolver.field_text(expr));
-        }
+        self.note_used_links(&args);
         if self.resolver.covered.contains(&it.span.start) {
             // A sink inside a helper whose every call was graded on its own.
         } else if let Some(wrapper) =
@@ -2750,8 +2743,7 @@ impl<'a> Visit<'a> for Scanner<'_, '_, '_, '_> {
             .iter()
             .map(|argument| self.resolver.argument_info(argument))
             .collect();
-        let exprs: Vec<_> = it.arguments.iter().map(Argument::as_expression).collect();
-        self.note_used_urls(&args, &exprs);
+        self.note_used_links(&args);
         self.classify(&path, it.span, &args);
         walk::walk_new_expression(self, it);
     }
@@ -2764,7 +2756,7 @@ impl<'a> Visit<'a> for Scanner<'_, '_, '_, '_> {
 
     fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
         let value = self.resolver.arg_info(&it.right);
-        self.note_used_urls(&[value], &[Some(&it.right)]);
+        self.note_used_links(&[value]);
         let target = match &it.left {
             AssignmentTarget::AssignmentTargetIdentifier(ident) => {
                 if self.resolver.symbol(ident).is_none() {
@@ -4138,12 +4130,26 @@ mod tests {
             "var E={id:'com.old.id',keywords:['x']};acode.setPluginInit(E.id,init);s.value[E.id]=1",
             "const p=JSON.parse('{\"id\":\"com.old.id\"}');acode.setPluginInit(p.id,init)",
             "acode.setPluginInit(p.id,init);var p={id:'dev.real.plugin',id:'com.old.id'}",
+            "const p={id:'com.old.id'};acode.setPluginInit.call(acode,p.id,init)",
+            "const p={id:'com.old.id'};acode.setPluginInit.apply(acode,[p.id,init])",
+            "const p={id:'com.old.id'};Reflect.apply(acode.setPluginInit,acode,[p.id,init])",
+            "const p={id:'com.old.id'};acode.setPluginUnmount(p.id,stop)",
+            "const p={id:'com.old.id'};acode.unmountPlugin(p.id)",
         ] {
             assert!(mismatch(source), "{source}");
         }
         assert!(!mismatch(
             "var E={id:'dev.real.plugin'};acode.setPluginInit(E.id,init)"
         ));
+        // Another file can change the id, so these don't make the unload fine.
+        for id in ["dev.real.plugin", "com.example.plugin"] {
+            let source = format!("const p={{id:'{id}'}};acode.unmountPlugin(p.id)");
+            assert!(
+                findings_for(&source, Some("dev.real.plugin"))
+                    .contains(&("tampering.unmount_dynamic".to_string(), Severity::Medium)),
+                "{source}"
+            );
+        }
     }
 
     #[test]
