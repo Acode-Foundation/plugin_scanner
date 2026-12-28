@@ -28,6 +28,8 @@ pub struct PluginManifest {
     pub permissions: Vec<String>,
     pub dependencies: Vec<String>,
     pub repository: Option<String>,
+    /// Links to the repository and the author.
+    pub links: Vec<String>,
     /// Installed path of the script Acode will load.
     pub entry: Option<String>,
 }
@@ -97,8 +99,18 @@ pub fn load(archive: &PluginArchive, report: &mut Report) -> Option<PluginManife
             Some(Value::Object(repo)) => string_field(repo, "url"),
             _ => None,
         },
+        links: Vec::new(),
         entry: None,
     };
+    manifest.links = manifest
+        .repository
+        .iter()
+        .cloned()
+        .chain(match object.get("author") {
+            Some(Value::Object(author)) => string_field(author, "url"),
+            _ => None,
+        })
+        .collect();
 
     validate_fields(&object, &manifest, report);
     manifest.entry = resolve_entry(&manifest, archive, report);

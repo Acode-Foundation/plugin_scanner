@@ -2735,7 +2735,11 @@ fn classify_lifecycle(ctx: &mut RuleContext<'_>, call: &Call<'_>) {
                 Severity::High,
                 Category::Tampering,
                 Some(call.span),
-                "Registers or unloads lifecycle hooks for a different plugin id",
+                if method == "unmountPlugin" {
+                    "Unloads a different plugin"
+                } else {
+                    "Registers under a different id than plugin.json, so it may not start or may replace another plugin's hooks"
+                },
                 format!("{method}({id:?}), plugin id is {own:?}"),
             )
             .keyed(id.to_ascii_lowercase()),
